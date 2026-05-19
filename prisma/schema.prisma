@@ -1,0 +1,125 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// Domain taxonomy — the "rules repository" you shared
+// Cohort  →  Category (Output Nudge Header)  →  RuleItem (Nudge)
+// ============================================================
+
+model Cohort {
+  id          String     @id @default(uuid())
+  number      Int        @unique // 1, 2, 3, 4
+  name        String     @unique // "Objection Handling", "Brand Affinity / Social Proof"
+  description String?
+  categories  Category[]
+  fields      Field[]    @relation("FieldCohortSource")
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+}
+
+model Category {
+  id          String     @id @default(uuid())
+  cohortId    String
+  cohort      Cohort     @relation(fields: [cohortId], references: [id], onDelete: Cascade)
+  name        String // "Understanding the economics", "Trust & Credibility"
+  description String?
+  ruleItems   RuleItem[]
+  fields      Field[]    @relation("FieldCategorySource")
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  @@unique([cohortId, name])
+}
+
+model RuleItem {
+  id          String   @id @default(uuid())
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  name        String // "Zero-Investment math not landing", "Wants neighbour / local reference"
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([categoryId, name])
+}
+
+// ============================================================
+// Field repository — declares the variables that may appear in
+// expressions, their type, the operators allowed on them, and
+// where their legal values come from.
+// ============================================================
+
+enum FieldDataType {
+  STRING
+  NUMBER
+  BOOLEAN
+  ENUM // single-valued enum, e.g. trust = "Hot"
+  ENUM_SET // multi-valued, e.g. objections = ["...", "..."]
+}
+
+enum FieldValueSource {
+  STATIC // values listed inline in allowedValuesStatic
+  RULE_ITEMS // values drawn from RuleItem rows (optionally filtered by cohort or category)
+}
+
+model Field {
+  id                  String           @id @default(uuid())
+  name                String           @unique // "objections", "trust", "readiness", "trust_label", "meeting_category"
+  description         String?
+  dataType            FieldDataType
+  allowedOperators    String[] // e.g. ["==","!=","in","not_in","contains","contains_any","contains_all"]
+  valueSource         FieldValueSource @default(STATIC)
+  allowedValuesStatic String[]         @default([]) // used when valueSource = STATIC (e.g. ["Hot","Warm","Cold"])
+  sourceCohortId      String? // used when valueSource = RULE_ITEMS (e.g. objections ← all rule items in cohort 1)
+  sourceCohort        Cohort?          @relation("FieldCohortSource", fields: [sourceCohortId], references: [id])
+  sourceCategoryId    String? // optional narrower scope (e.g. trust_label ← rule items in one category)
+  sourceCategory      Category?        @relation("FieldCategorySource", fields: [sourceCategoryId], references: [id])
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+}
+
+// ============================================================
+// Action tags — fixed list of outputs a rule can emit.
+// ============================================================
+
+model Action {
+  id          String   @id @default(uuid())
+  name        String   @unique // "Schedule EC visit", "Pitch 100% financing"
+  description String?
+  rulesAsTrueAction  Rule[] @relation("RuleTrueAction")
+  rulesAsFalseAction Rule[] @relation("RuleFalseAction")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// ============================================================
+// Rules — user-authored expressions stored as JSON Logic.
+// `expression` is validated against the Field repository at
+// write time, then evaluated against user-supplied data at
+// runtime to decide whether `action` fires.
+// ============================================================
+
+model Rule {
+  id            String   @id @default(uuid())
+  name          String
+  description   String?
+  actionId      String // fires when expression evaluates to true (required)
+  action        Action   @relation("RuleTrueAction", fields: [actionId], references: [id])
+  falseActionId String? // fires when expression evaluates to false (optional)
+  falseAction   Action?  @relation("RuleFalseAction", fields: [falseActionId], references: [id])
+  expression    Json // JSON Logic AST
+  priority      Int      @default(0)
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([actionId])
+  @@index([falseActionId])
+  @@index([active])
+}

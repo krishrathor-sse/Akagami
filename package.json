@@ -1,0 +1,21 @@
+{
+  "name": "akagami",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "prisma": {
+    "seed": "bun run prisma/seed.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/json-logic-js": "^2.0.8",
+    "prisma": "^6"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "@prisma/client": "^6",
+    "json-logic-js": "^2.0.5"
+  }
+}
