@@ -25,15 +25,17 @@ Given:
   authored by humans and validated against the field repository at write
   time;
 
-the engine evaluates a payload of data against every active rule and
-returns the list of actions that fire, sorted by priority.
+at runtime, given a specific rule id and a payload of data, the engine
+validates that the data matches the field repository, evaluates the
+rule's expression, and returns the action (if any) that the result
+should emit.
 
 Backend systems integrate in one or both of two roles:
 
-| Role           | What you do                                                 |
-| -------------- | ----------------------------------------------------------- |
-| **Author**     | Create / update / disable rules via the `/rules` endpoints. |
-| **Caller**     | At runtime, send a data payload to `/evaluate` and act on the returned actions. |
+| Role           | What you do                                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------------------------------ |
+| **Author**     | Create / update / disable rules via the `/rules` endpoints.                                                  |
+| **Caller**     | At a decision point in your flow, call `POST /evaluate/:id` with the relevant data and act on the action returned. |
 
 ---
 
@@ -86,8 +88,8 @@ A row in the `Rule` table containing:
   "actionId": "uuid (FK to Action) — fires when expression evaluates to true (required)",
   "falseActionId": "uuid (FK to Action) — fires when expression evaluates to false (optional, may be null)",
   "expression": { /* JSON Logic — see §6 */ },
-  "priority": 10,        // higher fires first in the matched[] response
-  "active": true,        // inactive rules are skipped at /evaluate
+  "priority": 10,        // ordering only — has no effect on a single-rule eval
+  "active": true,        // soft-disable flag; `/evaluate/:id` still evaluates if called explicitly
   "createdAt": "2026-05-18T16:34:00.000Z",
   "updatedAt": "2026-05-18T16:34:00.000Z"
 }
@@ -108,10 +110,18 @@ branch (rare, but valid).
 
 ### Evaluation
 
-`POST /evaluate` runs every active rule against your data and returns each
-rule that evaluated to `true`. Rules that error during evaluation (e.g.
-because your data is malformed) are silently skipped — they do not abort
-the batch.
+`POST /evaluate/:id` runs a **single rule** — the one identified by `:id`
+— against your data and returns the action that fires (or `null` if no
+action is configured for the side that fired).
+
+Unlike a batch evaluator, this endpoint is **strict** about the data
+payload: it inspects which fields the rule's expression depends on and
+rejects the request with a precise error list if any of them are
+missing, the wrong type, or hold an illegal value. The rule is only
+evaluated once the data passes that check.
+
+Inactive rules (`active: false`) are still evaluable when addressed by id
+— the caller has explicitly asked for them.
 
 ---
 
@@ -242,74 +252,66 @@ if the rule doesn't exist.
 
 Deletes the rule. **Response 204** on success, **404** if not found.
 
-### 4.8 `POST /evaluate`
+### 4.8 `POST /evaluate/:id`
 
-The main runtime endpoint. Send a payload of field values, receive the
-list of matched rules and their action tags.
+Runtime endpoint. Evaluates the **one rule** identified by `:id` against
+the data payload, after first validating the payload against the field
+repository.
 
 **Request body**
 
 ```json
 {
   "data": {
-    "objections": ["Price gap vs local vendor", "Down payment is the friction"],
     "trust": "Cold",
     "readiness": "Hot",
-    "trust_label": "Brand sceptical",
-    "meeting_category": "DM Present"
+    "objections": ["Price gap vs local vendor", "Down payment is the friction"]
   }
 }
 ```
 
-Field-by-field semantics:
+Field-by-field rules the engine enforces **before** evaluating:
 
-- `ENUM` fields expect a single string (`trust: "Cold"`).
-- `ENUM_SET` fields expect an array of strings (`objections: [...]`).
-- Missing fields are treated as `null`. Rules that reference them will
-  evaluate to `false` rather than error.
-- Extra fields that aren't in the repository are ignored.
-
-**The caller does NOT have to validate the payload against the repository
-before sending.** The evaluator is tolerant: bad values just cause rules
-to not match, they don't return errors. If you want strict input
-validation, do it client-side using `GET /fields`.
+- The data must contain **every field the rule's expression references**
+  (`{"var": "<name>"}`). Missing fields → 400.
+- `ENUM` / `STRING` fields require a string value.
+- `NUMBER` fields require a number.
+- `BOOLEAN` fields require a boolean.
+- `ENUM_SET` fields require an **array of strings**.
+- For enumerated fields (`ENUM`, `ENUM_SET`), every value must be one of
+  the field's legal values — see `GET /fields` for the live list.
+- Extra fields not referenced by this particular rule are **ignored**.
 
 **Response 200**
 
 ```json
 {
-  "evaluated": 8,
-  "matched": [
-    {
-      "ruleId": "...",
-      "ruleName": "Pitch 100% financing when down-payment or upfront-funds blocking",
-      "branch": "true",
-      "actionId": "...",
-      "actionName": "Pitch 100% financing",
-      "priority": 10
-    },
-    {
-      "ruleId": "...",
-      "ruleName": "Some rule with a false-branch action",
-      "branch": "false",
-      "actionId": "...",
-      "actionName": "Park for nurture",
-      "priority": 0
-    }
-  ]
+  "ruleId": "...",
+  "ruleName": "Branch on trust temperature",
+  "result": true,
+  "action": {
+    "id": "...",
+    "name": "Schedule EC visit",
+    "branch": "true"
+  }
 }
 ```
 
-- `evaluated` — count of active rules that were checked.
-- `matched` — rules that produced an action, **sorted by priority desc**
-  (ties broken by `createdAt` asc).
-- `branch` — `"true"` if the expression evaluated to true (`actionId`
-  fired), `"false"` if the expression evaluated to false **and** the
-  rule had a `falseActionId` set (`falseActionId` fired). Use this to
-  tell callers which side of the rule produced the action.
-- Rules whose expression evaluated to `false` with no `falseActionId`
-  set do **not** appear in `matched[]`.
-- Empty `matched: []` is a normal outcome and does not indicate an error.
+Field-by-field:
+
+- `result` — the raw boolean output of the expression.
+- `action` — the action that fires. May be `null` when `result` is
+  `false` and the rule has no `falseActionId` set. Otherwise it is an
+  object `{ id, name, branch }` where `branch` is `"true"` or `"false"`
+  matching which side of the rule emitted this action.
+
+Possible `action` shapes summarised:
+
+| `result` | `falseActionId` set? | `action`                                             |
+| -------- | -------------------- | ---------------------------------------------------- |
+| `true`   | (any)                | `{ id, name, branch: "true" }`                       |
+| `false`  | yes                  | `{ id, name, branch: "false" }`                      |
+| `false`  | no                   | `null`                                               |
 
 **Response 400 — bad body**
 
@@ -317,19 +319,35 @@ validation, do it client-side using `GET /fields`.
 { "error": "Body must be { data: { <field>: <value>, ... } }" }
 ```
 
+**Response 400 — data failed validation**
+
+```json
+{
+  "error": "Data failed validation",
+  "errors": [
+    { "path": "data.trust", "message": "Missing required field 'trust'" },
+    { "path": "data.readiness", "message": "Value 'Hottt' is not a legal value for field 'readiness'" }
+  ]
+}
+```
+
+**Response 404 — rule not found**
+
+```json
+{ "error": "Rule not found" }
+```
+
 ### 4.9 Admin endpoints (internal)
 
 | Endpoint                             | Purpose                                                |
 | ------------------------------------ | ------------------------------------------------------ |
 | `POST /admin/invalidate-registry`    | Force a reload of the field repository cache.          |
-| `POST /admin/invalidate-rules`       | Force a reload of the active-rules cache.              |
 | `GET /health`                        | `{ "ok": true }` — for liveness probes.                |
 
-The rule cache is invalidated automatically on rule POST/PATCH/DELETE, so
-callers should never need `/admin/invalidate-rules` in normal operation.
 The field-registry cache is invalidated only when the engine team mutates
 fields, rule items, or categories — until those endpoints exist, the
-admin route is the manual lever.
+admin route is the manual lever. Rules themselves are loaded per
+`/evaluate/:id` call, so no rule-side cache exists.
 
 ---
 
@@ -477,32 +495,42 @@ case-sensitively.
 ## 8. End-to-end usage — caller side
 
 ```ts
-// 1. Build the payload from your domain.
+// 1. You know which rule applies at this decision point.
+const RULE_ID = "5857cd70-678e-42a8-8a63-d5a61aafcdbc";
+
+// 2. Build the payload. You only need the fields *this rule* references —
+//    sending extras is fine, missing required ones is a 400.
 const data = {
-  objections: deriveObjectionsFromTranscript(call),
-  trust: customer.trustLabel,
-  readiness: customer.readinessLabel,
-  trust_label: customer.brandStance,
-  meeting_category: lastMeeting.outcome,
+  trust: customer.trustLabel,           // required by this rule
+  readiness: customer.readinessLabel,   // required by this rule
 };
 
-// 2. Hit /evaluate.
-const res = await fetch(`${RULE_ENGINE}/evaluate`, {
+// 3. Hit /evaluate/:id.
+const res = await fetch(`${RULE_ENGINE}/evaluate/${RULE_ID}`, {
   method: "POST",
   headers: { "content-type": "application/json" },
   body: JSON.stringify({ data }),
 });
-const { matched } = await res.json();
 
-// 3. Act on the highest-priority action (or all of them, depending on UX).
-for (const m of matched) {
-  enqueueAction(m.actionName, { ruleId: m.ruleId, customerId: customer.id });
+if (res.status === 400) {
+  const { errors } = await res.json();
+  // errors[].path identifies the offending field (e.g. "data.trust");
+  // fix the payload and retry.
+}
+
+const { result, action } = await res.json();
+
+// 4. Act on the action (if any).
+if (action) {
+  enqueueAction(action.name, { customerId: customer.id, branch: action.branch });
 }
 ```
 
 Callers do **not** need to load `/fields` at runtime — the field names in
 `data` are stable (additions are non-breaking, renames are flagged as a
-breaking-change release).
+breaking-change release). If the engine's field repository changes such
+that a rule now needs a field your caller doesn't send, you'll get a 400
+with a clear `Missing required field` message.
 
 ---
 
@@ -551,15 +579,18 @@ All non-2xx responses use:
 
 The most common cases:
 
-| Status | Cause                                                  | Extra fields              |
-| -----: | ------------------------------------------------------ | ------------------------- |
-| 400    | Body wasn't valid JSON, or required fields missing.    | —                         |
-| 400    | Expression failed validation.                          | `errors: [{path, message}]` |
-| 400    | `actionId` does not exist.                             | —                         |
-| 400    | `/evaluate` body wasn't `{ "data": {...} }`.           | —                         |
-| 404    | Rule not found (GET/PATCH/DELETE `/rules/:id`).        | —                         |
+| Status | Cause                                                       | Extra fields                  |
+| -----: | ----------------------------------------------------------- | ----------------------------- |
+| 400    | Body wasn't valid JSON, or required body fields missing.    | —                             |
+| 400    | Expression failed validation (`POST` / `PATCH /rules`).     | `errors: [{path, message}]`   |
+| 400    | `actionId` / `falseActionId` does not exist.                | —                             |
+| 400    | `/evaluate/:id` body wasn't `{ "data": {...} }`.            | —                             |
+| 400    | `/evaluate/:id` data failed validation against fields.      | `errors: [{path, message}]`   |
+| 404    | Rule not found (GET/PATCH/DELETE/POST `/rules/:id`, `/evaluate/:id`). | —                   |
 
-The validator error vocabulary you should expect in `errors[].message`:
+### Expression validation errors (rule authoring)
+
+`errors[].message` vocabulary from `POST` / `PATCH /rules`:
 
 - `Unknown field '<name>'`
 - `Operator '<op>' is not allowed for field '<name>'`
@@ -571,18 +602,30 @@ The validator error vocabulary you should expect in `errors[].message`:
 - `'<op>' requires exactly one side to be {"var": "<field>"}`
 - `'<op>' list cannot be empty`
 
-`errors[].path` is a dotted / bracketed path into the JSON expression,
-starting at `$` for the root. Use it to highlight the offending node in
-authoring UIs.
+`errors[].path` starts at `$` and points into the JSON expression.
+
+### Data validation errors (`/evaluate/:id`)
+
+`errors[].message` vocabulary, `errors[].path` of the form `data.<field>`
+or `data.<field>[<index>]`:
+
+- `Missing required field '<name>'`
+- `Field '<name>' expects a string, got <type>`
+- `Field '<name>' expects a number, got <type>`
+- `Field '<name>' expects a boolean, got <type>`
+- `Field '<name>' expects an array of strings, got <type>`
+- `Field '<name>' expects an array of strings, got <type> at index <i>`
+- `Value '<v>' is not a legal value for field '<name>'`
+- `Field '<name>' no longer exists in the field repository` *(rare; happens if a field is dropped while old rules still reference it)*
 
 ---
 
 ## 11. Operational notes
 
-- **Caching.** The engine keeps the field repository and the active-rules
-  list in memory. Writes through the API invalidate the relevant cache
-  automatically. Out-of-band DB writes (rare) need a manual
-  `POST /admin/invalidate-registry` or `/admin/invalidate-rules`.
+- **Caching.** The engine keeps the field repository in memory; out-of-band
+  DB writes to `Field` / `RuleItem` / `Category` need a manual `POST
+  /admin/invalidate-registry`. Rules themselves are not cached — each
+  `/evaluate/:id` call reads the rule by primary key (one indexed lookup).
 - **Idempotency.** None of the endpoints are idempotent on retry — a
   retried `POST /rules` creates a second rule. Use rule `name` as a
   natural key in your authoring tools.
@@ -590,17 +633,23 @@ authoring UIs.
   yet. If you need an audit trail today, capture the response body of
   POST/PATCH at the caller.
 - **Soft delete.** Use `PATCH /rules/:id` with `{"active": false}` rather
-  than DELETE if you might want to re-enable the rule later — the engine
-  skips inactive rules at evaluation.
-- **Priority.** Priority only orders the `matched[]` array; it does not
-  short-circuit. Every active rule is evaluated on every request. If you
-  need first-match semantics, take `matched[0]`.
+  than DELETE if you might want to re-enable the rule later. Note that
+  `/evaluate/:id` will still evaluate inactive rules when called
+  explicitly — `active` is for filtering in any future batch evaluator,
+  not for blocking direct calls.
+- **Priority.** Priority is still on the rule (used to order
+  `GET /rules`); it has no effect on a single-rule evaluation.
+- **Strict by design.** `/evaluate/:id` rejects malformed data before
+  evaluating. This is intentional: in a multi-team setup, silent fallback
+  hides upstream bugs. If you need permissive evaluation, omit the rule
+  from your decision flow rather than relaxing the engine.
 
 ---
 
 ## 12. Change log
 
-| Version | Date       | Change                                                                                                |
-| ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
-| 0.2.0   | 2026-05-18 | Rules gain optional `falseActionId`. `/evaluate` matches now include a `branch: "true"\|"false"` field. |
-| 0.1.0   | 2026-05-18 | Initial contract. Field repository, rules CRUD, `/evaluate`.                                          |
+| Version | Date       | Change                                                                                                                              |
+| ------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 0.3.0   | 2026-05-19 | **Breaking.** `POST /evaluate` removed; replaced by `POST /evaluate/:id` — single-rule, strict data validation, returns one action. |
+| 0.2.0   | 2026-05-18 | Rules gain optional `falseActionId`. `/evaluate` matches gained `branch: "true"\|"false"`.                                          |
+| 0.1.0   | 2026-05-18 | Initial contract. Field repository, rules CRUD, `/evaluate`.                                                                        |

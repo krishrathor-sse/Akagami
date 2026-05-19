@@ -1,12 +1,14 @@
 import jsonLogic from "json-logic-js";
-import type { Action, Rule } from "@prisma/client";
+import { FieldDataType, type Action, type Rule } from "@prisma/client";
 import { prisma } from "./db";
+import { getFieldRegistry, type FieldDef, type FieldRegistry } from "./registry";
 
 /**
  * The evaluator wraps json-logic-js with:
  *   - 5 custom operators that match the validator's vocabulary
  *     (not_in, contains, not_contains, contains_any, contains_all)
- *   - a process-local cache of active rules so warm /evaluate calls do 0 queries
+ *   - data-shape validation against the field repository, so an evaluation
+ *     never silently misbehaves because the caller sent bad data
  *
  * Built-in json-logic-js operators we rely on: and, or, !, ==, !=, in.
  */
@@ -14,7 +16,6 @@ import { prisma } from "./db";
 type RuleWithActions = Rule & { action: Action; falseAction: Action | null };
 
 let opsRegistered = false;
-let cachedRules: RuleWithActions[] | null = null;
 
 function registerOps(): void {
   if (opsRegistered) return;
@@ -47,73 +48,173 @@ function registerOps(): void {
   opsRegistered = true;
 }
 
-async function getActiveRules(): Promise<RuleWithActions[]> {
-  if (cachedRules) return cachedRules;
-  cachedRules = await prisma.rule.findMany({
-    where: { active: true },
-    include: { action: true, falseAction: true },
-    orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
-  });
-  return cachedRules;
-}
+// ---------- helpers ----------
 
-export function invalidateRuleCache(): void {
-  cachedRules = null;
-}
-
-export type EvaluationMatch = {
-  ruleId: string;
-  ruleName: string;
-  /** Which side of the rule fired: "true" = expression matched, "false" = expression did not match and the rule had a falseAction. */
-  branch: "true" | "false";
-  actionId: string;
-  actionName: string;
-  priority: number;
-};
-
-export type EvaluationResult = {
-  evaluated: number;
-  matched: EvaluationMatch[];
-};
-
-/**
- * Runs every active rule against `data` and returns the matches.
- * - 0 DB calls on a warm cache, 1 call on cold cache.
- * - Matches are returned sorted by priority desc (then insertion order).
- */
-export async function evaluate(data: Record<string, unknown>): Promise<EvaluationResult> {
-  registerOps();
-  const rules = await getActiveRules();
-  const matched: EvaluationMatch[] = [];
-
-  for (const rule of rules) {
-    let result: unknown;
-    try {
-      result = jsonLogic.apply(rule.expression as never, data);
-    } catch {
-      // json-logic-js throws on a few malformed shapes — skip rather than fail the whole batch.
-      continue;
-    }
-    if (result === true) {
-      matched.push({
-        ruleId: rule.id,
-        ruleName: rule.name,
-        branch: "true",
-        actionId: rule.action.id,
-        actionName: rule.action.name,
-        priority: rule.priority,
-      });
-    } else if (result === false && rule.falseAction) {
-      matched.push({
-        ruleId: rule.id,
-        ruleName: rule.name,
-        branch: "false",
-        actionId: rule.falseAction.id,
-        actionName: rule.falseAction.name,
-        priority: rule.priority,
-      });
+/** Walks a JSON Logic expression and collects every field name referenced by {"var": "<name>"}. */
+function collectFieldRefs(expr: unknown, out: Set<string> = new Set()): Set<string> {
+  if (expr === null || expr === undefined) return out;
+  if (Array.isArray(expr)) {
+    for (const e of expr) collectFieldRefs(e, out);
+    return out;
+  }
+  if (typeof expr !== "object") return out;
+  for (const [key, value] of Object.entries(expr as Record<string, unknown>)) {
+    if (key === "var" && typeof value === "string") {
+      out.add(value);
+    } else {
+      collectFieldRefs(value, out);
     }
   }
+  return out;
+}
 
-  return { evaluated: rules.length, matched };
+export type DataValidationError = { path: string; message: string };
+
+/**
+ * Checks every field the expression depends on against the data the caller
+ * sent. Each error pinpoints exactly which field / element is at fault so
+ * the caller can fix the payload without guessing.
+ */
+function validateData(
+  data: Record<string, unknown>,
+  referencedFields: Set<string>,
+  registry: FieldRegistry,
+): DataValidationError[] {
+  const errors: DataValidationError[] = [];
+
+  for (const name of referencedFields) {
+    const field = registry.get(name);
+    if (!field) {
+      // A rule that survived authoring shouldn't reference unknown fields,
+      // but if the field repository changed under us, surface it.
+      errors.push({ path: `data.${name}`, message: `Field '${name}' no longer exists in the field repository` });
+      continue;
+    }
+
+    const value = data[name];
+    if (value === undefined || value === null) {
+      errors.push({ path: `data.${name}`, message: `Missing required field '${name}'` });
+      continue;
+    }
+
+    validateFieldValue(name, value, field, errors);
+  }
+
+  return errors;
+}
+
+function validateFieldValue(name: string, value: unknown, field: FieldDef, errors: DataValidationError[]): void {
+  switch (field.dataType) {
+    case FieldDataType.STRING:
+    case FieldDataType.ENUM: {
+      if (typeof value !== "string") {
+        errors.push({ path: `data.${name}`, message: `Field '${name}' expects a string, got ${jsType(value)}` });
+        return;
+      }
+      if (field.allowedValues && !field.allowedValues.has(value)) {
+        errors.push({ path: `data.${name}`, message: `Value '${value}' is not a legal value for field '${name}'` });
+      }
+      return;
+    }
+    case FieldDataType.NUMBER:
+      if (typeof value !== "number") {
+        errors.push({ path: `data.${name}`, message: `Field '${name}' expects a number, got ${jsType(value)}` });
+      }
+      return;
+    case FieldDataType.BOOLEAN:
+      if (typeof value !== "boolean") {
+        errors.push({ path: `data.${name}`, message: `Field '${name}' expects a boolean, got ${jsType(value)}` });
+      }
+      return;
+    case FieldDataType.ENUM_SET: {
+      if (!Array.isArray(value)) {
+        errors.push({ path: `data.${name}`, message: `Field '${name}' expects an array of strings, got ${jsType(value)}` });
+        return;
+      }
+      value.forEach((v, i) => {
+        const path = `data.${name}[${i}]`;
+        if (typeof v !== "string") {
+          errors.push({ path, message: `Field '${name}' expects an array of strings, got ${jsType(v)} at index ${i}` });
+          return;
+        }
+        if (field.allowedValues && !field.allowedValues.has(v)) {
+          errors.push({ path, message: `Value '${v}' is not a legal value for field '${name}'` });
+        }
+      });
+      return;
+    }
+  }
+}
+
+function jsType(x: unknown): string {
+  if (x === null) return "null";
+  if (Array.isArray(x)) return "array";
+  return typeof x;
+}
+
+// ---------- public surface ----------
+
+export type EmittedAction = { id: string; name: string; branch: "true" | "false" };
+
+export type EvaluateOutcome =
+  | { kind: "not_found" }
+  | { kind: "data_invalid"; errors: DataValidationError[] }
+  | {
+      kind: "ok";
+      ruleId: string;
+      ruleName: string;
+      result: boolean;
+      action: EmittedAction | null;
+    };
+
+/**
+ * Loads the rule by id, validates the caller's data against the fields its
+ * expression depends on, and evaluates the expression. Returns:
+ *
+ *   { kind: "not_found" }     — no such rule
+ *   { kind: "data_invalid", errors } — data doesn't match the field repository
+ *   { kind: "ok", result, action }   — `result` is the raw boolean; `action`
+ *                                      is the action that fires (true-branch,
+ *                                      false-branch, or null if no action is
+ *                                      configured for the side that fired).
+ */
+export async function evaluateOne(
+  ruleId: string,
+  data: Record<string, unknown>,
+): Promise<EvaluateOutcome> {
+  registerOps();
+
+  const rule = (await prisma.rule.findUnique({
+    where: { id: ruleId },
+    include: { action: true, falseAction: true },
+  })) as RuleWithActions | null;
+
+  if (!rule) return { kind: "not_found" };
+
+  const registry = await getFieldRegistry();
+  const refs = collectFieldRefs(rule.expression);
+  const errors = validateData(data, refs, registry);
+  if (errors.length > 0) return { kind: "data_invalid", errors };
+
+  let result: boolean;
+  try {
+    result = jsonLogic.apply(rule.expression as never, data) === true;
+  } catch {
+    result = false;
+  }
+
+  let action: EmittedAction | null = null;
+  if (result) {
+    action = { id: rule.action.id, name: rule.action.name, branch: "true" };
+  } else if (rule.falseAction) {
+    action = { id: rule.falseAction.id, name: rule.falseAction.name, branch: "false" };
+  }
+
+  return {
+    kind: "ok",
+    ruleId: rule.id,
+    ruleName: rule.name,
+    result,
+    action,
+  };
 }

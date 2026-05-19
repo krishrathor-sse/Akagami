@@ -1,7 +1,7 @@
 import { prisma } from "./db";
 import { getFieldRegistry, invalidateFieldRegistry } from "./registry";
 import { validateExpression } from "./validator";
-import { evaluate, invalidateRuleCache } from "./evaluator";
+import { evaluateOne } from "./evaluator";
 
 type RuleCreateBody = {
   name: string;
@@ -104,7 +104,6 @@ const server = Bun.serve({
           },
           include: { action: true, falseAction: true },
         });
-        invalidateRuleCache();
         return json(rule, { status: 201 });
       },
     },
@@ -149,8 +148,7 @@ const server = Bun.serve({
             },
             include: { action: true, falseAction: true },
           });
-          invalidateRuleCache();
-          return json(rule);
+            return json(rule);
         } catch {
           return err(404, "Rule not found");
         }
@@ -158,7 +156,6 @@ const server = Bun.serve({
       DELETE: async (req) => {
         try {
           await prisma.rule.delete({ where: { id: req.params.id } });
-          invalidateRuleCache();
           return new Response(null, { status: 204 });
         } catch {
           return err(404, "Rule not found");
@@ -166,28 +163,34 @@ const server = Bun.serve({
       },
     },
 
-    // -------- Evaluate --------
-    "/evaluate": {
+    // -------- Evaluate a single rule against a data payload --------
+    "/evaluate/:id": {
       POST: async (req) => {
         const body = await readJson<{ data?: Record<string, unknown> }>(req);
         if (!body || typeof body.data !== "object" || body.data === null || Array.isArray(body.data)) {
           return err(400, "Body must be { data: { <field>: <value>, ... } }");
         }
-        const result = await evaluate(body.data);
-        return json(result);
+        const outcome = await evaluateOne(req.params.id, body.data);
+        switch (outcome.kind) {
+          case "not_found":
+            return err(404, "Rule not found");
+          case "data_invalid":
+            return err(400, "Data failed validation", { errors: outcome.errors });
+          case "ok":
+            return json({
+              ruleId: outcome.ruleId,
+              ruleName: outcome.ruleName,
+              result: outcome.result,
+              action: outcome.action,
+            });
+        }
       },
     },
 
-    // -------- Cache control (handy for ops) --------
+    // -------- Cache control (field repository only) --------
     "/admin/invalidate-registry": {
       POST: () => {
         invalidateFieldRegistry();
-        return json({ ok: true });
-      },
-    },
-    "/admin/invalidate-rules": {
-      POST: () => {
-        invalidateRuleCache();
         return json({ ok: true });
       },
     },

@@ -1,209 +1,239 @@
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { prisma } from "./db";
-import { evaluate, invalidateRuleCache } from "./evaluator";
+import { evaluateOne } from "./evaluator";
 
 /**
- * These tests assume `bun run prisma/seedRules.ts` has been run (the 8 sheet
- * rules are persisted with priority 10). Each test builds a data payload and
- * asserts the expected action(s) fire.
- *
- * We assert by actionName because the same action could in principle be
- * driven by multiple rules — actionName is the stable contract.
+ * Single-rule evaluation tests. Each test creates the rule(s) it needs in
+ * beforeAll and cleans up in afterAll so it doesn't depend on which sample
+ * rules happen to be seeded.
  */
-
-beforeAll(() => {
-  invalidateRuleCache();
-});
 
 afterAll(async () => {
   await prisma.$disconnect();
 });
 
-function actionsOf(matched: { actionName: string }[]): Set<string> {
-  return new Set(matched.map((m) => m.actionName));
-}
+// ------------------------------------------------------------------
+// True branch
+// ------------------------------------------------------------------
+describe("true branch", () => {
+  let ruleId = "";
 
-test("rule 1: neighbour-ref objection + warm readiness → Schedule EC visit", async () => {
-  const r = await evaluate({
-    objections: ["Wants neighbour / local reference"],
-    trust: "Warm",
-    readiness: "Warm",
-  });
-  expect(actionsOf(r.matched).has("Schedule EC visit")).toBe(true);
-});
-
-test("rule 1: warranty-claim + cold trust + hot readiness → EC visit fires", async () => {
-  const r = await evaluate({
-    objections: ["Warranty claim worry"],
-    trust: "Cold",
-    readiness: "Hot",
-  });
-  expect(actionsOf(r.matched).has("Schedule EC visit")).toBe(true);
-});
-
-test("rule 1 does NOT fire when readiness is Cold", async () => {
-  const r = await evaluate({
-    objections: ["Wants neighbour / local reference"],
-    trust: "Warm",
-    readiness: "Cold",
-  });
-  expect(actionsOf(r.matched).has("Schedule EC visit")).toBe(false);
-});
-
-test("rule 2: roof / drilling / readiness conflict + warm readiness → Schedule site visit", async () => {
-  const r = await evaluate({
-    objections: ["RCC drilling concern"],
-    readiness: "Warm",
-  });
-  expect(actionsOf(r.matched).has("Schedule site visit")).toBe(true);
-});
-
-test("rule 3: down-payment friction + hot readiness → Pitch 100% financing", async () => {
-  const r = await evaluate({
-    objections: ["Down payment is the friction"],
-    readiness: "Hot",
-  });
-  expect(actionsOf(r.matched).has("Pitch 100% financing")).toBe(true);
-});
-
-test("rule 4: price-gap objection + warm trust → Bridge price gap", async () => {
-  const r = await evaluate({
-    objections: ["Price gap vs local vendor"],
-    trust: "Warm",
-  });
-  expect(actionsOf(r.matched).has("Bridge the price gap with the local vendor")).toBe(true);
-});
-
-test("rule 4 does NOT fire when trust is Cold", async () => {
-  const r = await evaluate({
-    objections: ["Price gap vs local vendor"],
-    trust: "Cold",
-  });
-  expect(actionsOf(r.matched).has("Bridge the price gap with the local vendor")).toBe(false);
-});
-
-test("rule 5: EMI-vs-bill objection + hot readiness → Pitch EMI ≤ current bill", async () => {
-  const r = await evaluate({
-    objections: ["EMI vs current bill comparison"],
-    readiness: "Hot",
-  });
-  expect(actionsOf(r.matched).has("Pitch EMI ≤ current bill")).toBe(true);
-});
-
-test("rule 6 (branch A): cold trust + brand objections → Give brand assurance", async () => {
-  const r = await evaluate({
-    objections: ["Fraud anxiety"],
-    trust: "Cold",
-  });
-  expect(actionsOf(r.matched).has("Give more assurance on the brand")).toBe(true);
-});
-
-test("rule 6 (branch B): trust_label = Brand sceptical → Give brand assurance", async () => {
-  const r = await evaluate({
-    objections: [],
-    trust: "Hot",
-    trust_label: "Brand sceptical",
-  });
-  expect(actionsOf(r.matched).has("Give more assurance on the brand")).toBe(true);
-});
-
-test("rule 7 fires regardless of readiness", async () => {
-  for (const readiness of ["Cold", "Warm", "Hot"]) {
-    const r = await evaluate({
-      objections: ["Generation guarantee asked"],
-      readiness,
+  beforeAll(async () => {
+    const action = await prisma.action.findUniqueOrThrow({ where: { name: "Pitch 100% financing" } });
+    const rule = await prisma.rule.create({
+      data: {
+        name: "test: financing on down-payment friction + warm/hot readiness",
+        actionId: action.id,
+        expression: {
+          and: [
+            { contains_any: [{ var: "objections" }, ["Down payment is the friction", "Upfront funds not available"]] },
+            { in: [{ var: "readiness" }, ["Hot", "Warm"]] },
+          ],
+        } as never,
+        priority: 0,
+        active: true,
+      },
     });
-    expect(actionsOf(r.matched).has("Show customer testimonials who experienced the generation guarantee")).toBe(true);
-  }
-});
-
-test("rule 8: meeting_category = 'DM Not Present' → Re-meet with right DM", async () => {
-  const r = await evaluate({ meeting_category: "DM Not Present" });
-  expect(actionsOf(r.matched).has("Re-meeting with right DM")).toBe(true);
-});
-
-test("matched results are sorted by priority desc", async () => {
-  const r = await evaluate({
-    objections: ["Wants neighbour / local reference", "Price gap vs local vendor"],
-    trust: "Warm",
-    readiness: "Warm",
+    ruleId = rule.id;
   });
-  for (let i = 1; i < r.matched.length; i++) {
-    expect(r.matched[i - 1].priority).toBeGreaterThanOrEqual(r.matched[i].priority);
-  }
+
+  afterAll(async () => {
+    await prisma.rule.delete({ where: { id: ruleId } });
+  });
+
+  test("true → emits true-branch action", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: ["Down payment is the friction"],
+      readiness: "Hot",
+    });
+    expect(r.kind).toBe("ok");
+    if (r.kind !== "ok") return;
+    expect(r.result).toBe(true);
+    expect(r.action).not.toBeNull();
+    expect(r.action!.branch).toBe("true");
+    expect(r.action!.name).toBe("Pitch 100% financing");
+  });
+
+  test("false (no false action) → action is null, result is false", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: ["Down payment is the friction"],
+      readiness: "Cold",
+    });
+    expect(r.kind).toBe("ok");
+    if (r.kind !== "ok") return;
+    expect(r.result).toBe(false);
+    expect(r.action).toBeNull();
+  });
 });
 
-test("empty input matches nothing", async () => {
-  const r = await evaluate({});
-  expect(r.matched.length).toBe(0);
-});
-
-test("evaluate reports total rules evaluated", async () => {
-  const r = await evaluate({});
-  expect(r.evaluated).toBeGreaterThanOrEqual(8);
-});
-
-test("existing matches carry branch: 'true'", async () => {
-  const r = await evaluate({ meeting_category: "DM Not Present" });
-  const m = r.matched.find((x) => x.actionName === "Re-meeting with right DM");
-  expect(m?.branch).toBe("true");
-});
-
-// ---------- False-branch behavior ----------
-
-describe("false-branch action", () => {
-  let testRuleId: string | null = null;
-  const TEST_RULE_NAME = "__test_false_branch__";
+// ------------------------------------------------------------------
+// False branch
+// ------------------------------------------------------------------
+describe("false branch", () => {
+  let ruleId = "";
 
   beforeAll(async () => {
     const trueAction = await prisma.action.findUniqueOrThrow({ where: { name: "Schedule EC visit" } });
     const falseAction = await prisma.action.findUniqueOrThrow({ where: { name: "Re-meeting with right DM" } });
-
-    // expression: trust == "Hot"
-    //   true  → Schedule EC visit
-    //   false → Re-meeting with right DM
     const rule = await prisma.rule.create({
       data: {
-        name: TEST_RULE_NAME,
+        name: "test: branch on trust=Hot",
         actionId: trueAction.id,
         falseActionId: falseAction.id,
         expression: { "==": [{ var: "trust" }, "Hot"] } as never,
-        priority: 100, // bump above the seeded rules so it shows up first
+        priority: 0,
         active: true,
       },
     });
-    testRuleId = rule.id;
-    invalidateRuleCache();
+    ruleId = rule.id;
   });
 
   afterAll(async () => {
-    if (testRuleId) {
-      await prisma.rule.delete({ where: { id: testRuleId } });
-      invalidateRuleCache();
-    }
+    await prisma.rule.delete({ where: { id: ruleId } });
   });
 
-  test("true-branch fires with branch label 'true'", async () => {
-    const r = await evaluate({ trust: "Hot" });
-    const m = r.matched.find((x) => x.ruleName === TEST_RULE_NAME);
-    expect(m).toBeDefined();
-    expect(m!.branch).toBe("true");
-    expect(m!.actionName).toBe("Schedule EC visit");
+  test("trust=Hot → true-branch action", async () => {
+    const r = await evaluateOne(ruleId, { trust: "Hot" });
+    expect(r.kind).toBe("ok");
+    if (r.kind !== "ok") return;
+    expect(r.result).toBe(true);
+    expect(r.action!.branch).toBe("true");
+    expect(r.action!.name).toBe("Schedule EC visit");
   });
 
-  test("false-branch fires with branch label 'false'", async () => {
-    const r = await evaluate({ trust: "Cold" });
-    const m = r.matched.find((x) => x.ruleName === TEST_RULE_NAME);
-    expect(m).toBeDefined();
-    expect(m!.branch).toBe("false");
-    expect(m!.actionName).toBe("Re-meeting with right DM");
+  test("trust=Cold → false-branch action", async () => {
+    const r = await evaluateOne(ruleId, { trust: "Cold" });
+    expect(r.kind).toBe("ok");
+    if (r.kind !== "ok") return;
+    expect(r.result).toBe(false);
+    expect(r.action!.branch).toBe("false");
+    expect(r.action!.name).toBe("Re-meeting with right DM");
+  });
+});
+
+// ------------------------------------------------------------------
+// Data validation
+// ------------------------------------------------------------------
+describe("data validation", () => {
+  let ruleId = "";
+
+  beforeAll(async () => {
+    const action = await prisma.action.findUniqueOrThrow({ where: { name: "Schedule EC visit" } });
+    const rule = await prisma.rule.create({
+      data: {
+        name: "test: data validation",
+        actionId: action.id,
+        expression: {
+          and: [
+            { contains: [{ var: "objections" }, "Fraud anxiety"] },
+            { "==": [{ var: "trust" }, "Cold"] },
+          ],
+        } as never,
+        priority: 0,
+        active: true,
+      },
+    });
+    ruleId = rule.id;
   });
 
-  test("rules without falseActionId stay silent on a false eval", async () => {
-    // Rule 8 (Re-meet with right DM) has no false action; with a non-matching
-    // meeting_category it must NOT appear in matched[].
-    const r = await evaluate({ meeting_category: "DM Present" });
-    const m = r.matched.find((x) => x.ruleName === "Re-meet with right DM when previous meeting lacked DM");
-    expect(m).toBeUndefined();
+  afterAll(async () => {
+    await prisma.rule.delete({ where: { id: ruleId } });
   });
+
+  test("missing required field rejects with data_invalid", async () => {
+    const r = await evaluateOne(ruleId, { trust: "Cold" }); // objections missing
+    expect(r.kind).toBe("data_invalid");
+    if (r.kind !== "data_invalid") return;
+    expect(r.errors.some((e) => e.message.includes("Missing required field 'objections'"))).toBe(true);
+  });
+
+  test("wrong type rejects: string where set is expected", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: "Fraud anxiety", // should be an array
+      trust: "Cold",
+    });
+    expect(r.kind).toBe("data_invalid");
+    if (r.kind !== "data_invalid") return;
+    expect(r.errors[0].message).toContain("expects an array of strings");
+  });
+
+  test("illegal enum value rejects: 'Hottt'", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: ["Fraud anxiety"],
+      trust: "Hottt",
+    });
+    expect(r.kind).toBe("data_invalid");
+    if (r.kind !== "data_invalid") return;
+    expect(r.errors[0].message).toContain("'Hottt'");
+  });
+
+  test("illegal set value rejects with element path", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: ["Fraud anxiety", "Not a real nudge"],
+      trust: "Cold",
+    });
+    expect(r.kind).toBe("data_invalid");
+    if (r.kind !== "data_invalid") return;
+    const err = r.errors.find((e) => e.path === "data.objections[1]");
+    expect(err).toBeDefined();
+    expect(err!.message).toContain("not a legal value");
+  });
+
+  test("non-string element in set rejects", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: ["Fraud anxiety", 42 as unknown as string],
+      trust: "Cold",
+    });
+    expect(r.kind).toBe("data_invalid");
+  });
+
+  test("valid data passes validation and evaluates", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: ["Fraud anxiety"],
+      trust: "Cold",
+    });
+    expect(r.kind).toBe("ok");
+    if (r.kind !== "ok") return;
+    expect(r.result).toBe(true);
+    expect(r.action!.name).toBe("Schedule EC visit");
+  });
+
+  test("extra fields are ignored", async () => {
+    const r = await evaluateOne(ruleId, {
+      objections: ["Fraud anxiety"],
+      trust: "Cold",
+      something_unrelated: "value",
+    });
+    expect(r.kind).toBe("ok");
+  });
+});
+
+// ------------------------------------------------------------------
+// Unknown rule id
+// ------------------------------------------------------------------
+test("unknown rule id → not_found", async () => {
+  const r = await evaluateOne("00000000-0000-0000-0000-000000000000", { trust: "Hot" });
+  expect(r.kind).toBe("not_found");
+});
+
+// ------------------------------------------------------------------
+// Inactive rules still evaluate when requested by id
+// ------------------------------------------------------------------
+test("inactive rules still evaluate when requested explicitly", async () => {
+  const action = await prisma.action.findUniqueOrThrow({ where: { name: "Schedule EC visit" } });
+  const rule = await prisma.rule.create({
+    data: {
+      name: "test: inactive",
+      actionId: action.id,
+      expression: { "==": [{ var: "trust" }, "Hot"] } as never,
+      active: false,
+    },
+  });
+  try {
+    const r = await evaluateOne(rule.id, { trust: "Hot" });
+    expect(r.kind).toBe("ok");
+    if (r.kind === "ok") expect(r.result).toBe(true);
+  } finally {
+    await prisma.rule.delete({ where: { id: rule.id } });
+  }
 });

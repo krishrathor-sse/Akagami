@@ -6,11 +6,13 @@
 #   1. discover the field repository
 #   2. discover the action catalog
 #   3. create a single-action rule (true-branch only)
-#   4. evaluate it against a positive payload and a negative payload
+#   4. evaluate that rule via POST /evaluate/:id — positive, negative,
+#      missing-field, and illegal-value scenarios
 #   5. create a dual-action rule (true + false branches)
-#   6. evaluate it to see each branch fire
+#   6. evaluate it to see each branch return its action
 #   7. PATCH the rule (clear the false-branch)
-#   8. DELETE the demo rules
+#   8. show what an authoring validation error looks like
+#   9. DELETE the demo rules
 #
 # Prerequisites:
 #   - the server is running:    bun run src/server.ts
@@ -97,43 +99,47 @@ echo "$RULE_SIMPLE" | $JQ '{id, name, action: .action.name, priority}'
 RULE_SIMPLE_ID=$(echo "$RULE_SIMPLE" | $JQ -r '.id')
 
 # ---------------------------------------------------------------------------
-# 5. Evaluate the rule.
-#    First payload should match (down-payment objection + Hot readiness).
-#    Second should NOT (same objection but readiness is Cold).
+# 5. Evaluate the simple rule.
+#    /evaluate/:id targets ONE rule by id. The engine validates that the
+#    data has every field this rule references with the correct type and
+#    legal values before evaluating.
 # ---------------------------------------------------------------------------
-header "5a. POST /evaluate  — positive payload"
-curl -fsS -X POST "$BASE/evaluate" \
+header "5a. POST /evaluate/:id  — true branch fires"
+curl -fsS -X POST "$BASE/evaluate/$RULE_SIMPLE_ID" \
   -H 'content-type: application/json' \
   -d '{
     "data": {
       "objections": ["Down payment is the friction"],
-      "trust": "Warm",
       "readiness": "Hot"
     }
   }' |
-  $JQ '{evaluated, matched: [.matched[] | {ruleName, branch, actionName, priority}]}'
+  $JQ '{ruleName, result, action}'
 
-header "5b. POST /evaluate  — negative payload (readiness Cold)"
-curl -fsS -X POST "$BASE/evaluate" \
+header "5b. POST /evaluate/:id  — expression false, no false-branch → action: null"
+curl -fsS -X POST "$BASE/evaluate/$RULE_SIMPLE_ID" \
   -H 'content-type: application/json' \
   -d '{
     "data": {
       "objections": ["Down payment is the friction"],
-      "trust": "Warm",
       "readiness": "Cold"
     }
   }' |
-  $JQ '[.matched[] | select(.ruleName | startswith("demo:"))] as $demo
-         | { demoMatches: ($demo | length), demoEntries: $demo }'
+  $JQ '{ruleName, result, action}'
+
+header "5c. POST /evaluate/:id  — missing required field (HTTP 400)"
+curl -sS -o /tmp/akagami-eval.json -w "HTTP %{http_code}\n" -X POST "$BASE/evaluate/$RULE_SIMPLE_ID" \
+  -H 'content-type: application/json' \
+  -d '{"data": {"readiness": "Hot"}}'
+$JQ . /tmp/akagami-eval.json
+
+header "5d. POST /evaluate/:id  — illegal enum value (HTTP 400)"
+curl -sS -o /tmp/akagami-eval.json -w "HTTP %{http_code}\n" -X POST "$BASE/evaluate/$RULE_SIMPLE_ID" \
+  -H 'content-type: application/json' \
+  -d '{"data": {"objections": ["Down payment is the friction"], "readiness": "Hottt"}}'
+$JQ . /tmp/akagami-eval.json
 
 # ---------------------------------------------------------------------------
-# 6. Create a dual-action rule.
-#    English: "If trust is Hot, the customer is closeable — schedule an EC
-#    visit. Otherwise re-meet with the decision maker."
-#
-#    Note this fires *on every evaluate call* because the false-branch is
-#    set — there's no 'no-match' silence. Use priority + caller-side filtering
-#    if you only want this to surface in specific contexts.
+# 6. Create a dual-action rule (true + false branches both emit actions).
 # ---------------------------------------------------------------------------
 header "6. POST /rules  — dual-action rule (true + false branches)"
 
@@ -154,25 +160,23 @@ JSON
 echo "$RULE_DUAL" | $JQ '{id, name, trueAction: .action.name, falseAction: .falseAction.name, priority}'
 RULE_DUAL_ID=$(echo "$RULE_DUAL" | $JQ -r '.id')
 
-header "6a. POST /evaluate  — trust=Hot  →  true branch fires"
-curl -fsS -X POST "$BASE/evaluate" \
+header "6a. POST /evaluate/:id  — trust=Hot  →  true-branch action"
+curl -fsS -X POST "$BASE/evaluate/$RULE_DUAL_ID" \
   -H 'content-type: application/json' \
   -d '{"data": {"trust": "Hot"}}' |
-  $JQ '[.matched[] | select(.ruleName == "demo: branch on trust temperature")][0]
-         | {branch, actionName}'
+  $JQ '{result, action}'
 
-header "6b. POST /evaluate  — trust=Cold  →  false branch fires"
-curl -fsS -X POST "$BASE/evaluate" \
+header "6b. POST /evaluate/:id  — trust=Cold  →  false-branch action"
+curl -fsS -X POST "$BASE/evaluate/$RULE_DUAL_ID" \
   -H 'content-type: application/json' \
   -d '{"data": {"trust": "Cold"}}' |
-  $JQ '[.matched[] | select(.ruleName == "demo: branch on trust temperature")][0]
-         | {branch, actionName}'
+  $JQ '{result, action}'
 
 # ---------------------------------------------------------------------------
 # 7. PATCH the dual-action rule to clear the false branch.
 #    Sending falseActionId = null is how you remove a previously-set
-#    false action. After this PATCH, the rule goes silent on a false eval
-#    instead of emitting an action.
+#    false action. After this PATCH, an expression-false evaluation will
+#    return result: false and action: null instead of emitting an action.
 # ---------------------------------------------------------------------------
 header "7. PATCH /rules/:id  — clear the false branch"
 curl -fsS -X PATCH "$BASE/rules/$RULE_DUAL_ID" \
@@ -180,12 +184,11 @@ curl -fsS -X PATCH "$BASE/rules/$RULE_DUAL_ID" \
   -d '{"falseActionId": null}' |
   $JQ '{id, name, action: .action.name, falseAction}'
 
-header "7a. POST /evaluate  — trust=Cold now produces no demo match"
-curl -fsS -X POST "$BASE/evaluate" \
+header "7a. POST /evaluate/:id  — trust=Cold now returns action: null"
+curl -fsS -X POST "$BASE/evaluate/$RULE_DUAL_ID" \
   -H 'content-type: application/json' \
   -d '{"data": {"trust": "Cold"}}' |
-  $JQ '[.matched[] | select(.ruleName == "demo: branch on trust temperature")] as $d
-         | { demoMatches: ($d | length) }'
+  $JQ '{result, action}'
 
 # ---------------------------------------------------------------------------
 # 8. Validation error — what authoring failures look like.
@@ -201,7 +204,7 @@ curl -sS -o /tmp/akagami-bad.json -w "HTTP %{http_code}\n" -X POST "$BASE/rules"
     \"expression\": { \"contains\": [{ \"var\": \"trust\" }, \"Cold\"] }
   }"
 $JQ . /tmp/akagami-bad.json
-rm -f /tmp/akagami-bad.json
+rm -f /tmp/akagami-bad.json /tmp/akagami-eval.json
 
 # ---------------------------------------------------------------------------
 # 9. Cleanup — remove the demo rules so the DB stays tidy.

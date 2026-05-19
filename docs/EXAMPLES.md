@@ -46,7 +46,7 @@ curl http://localhost:3000/health
 
 ## 2. Discover fields — `GET /fields`
 
-Use this first to learn which field names to send in your `/evaluate`
+Use this first to learn which field names to send in your `/evaluate/:id`
 payload, what each expects, and what operators are legal on each.
 
 ```bash
@@ -146,17 +146,21 @@ curl -X POST http://localhost:3000/rules \
 
 ---
 
-## 5. Evaluate against data — `POST /evaluate`
+## 5. Evaluate a specific rule — `POST /evaluate/:id`
 
-### 5a. Positive payload — should match
+You always evaluate **one rule at a time** by id. The engine first checks
+that your data has every field this rule needs (with the right type and
+legal values), then evaluates and returns the action that fires (or
+`null`).
+
+### 5a. True branch fires
 
 ```bash
-curl -X POST http://localhost:3000/evaluate \
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
   -H 'content-type: application/json' \
   -d '{
     "data": {
       "objections": ["Down payment is the friction"],
-      "trust": "Warm",
       "readiness": "Hot"
     }
   }'
@@ -165,29 +169,25 @@ curl -X POST http://localhost:3000/evaluate \
 **200**
 ```json
 {
-  "evaluated": 9,
-  "matched": [
-    {
-      "ruleId": "99999999-9999-9999-9999-999999999999",
-      "ruleName": "Pitch 100% financing when down-payment / upfront blocks deal",
-      "branch": "true",
-      "actionId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-      "actionName": "Pitch 100% financing",
-      "priority": 50
-    }
-  ]
+  "ruleId": "99999999-9999-9999-9999-999999999999",
+  "ruleName": "Pitch 100% financing when down-payment / upfront blocks deal",
+  "result": true,
+  "action": {
+    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "name": "Pitch 100% financing",
+    "branch": "true"
+  }
 }
 ```
 
-### 5b. Negative payload — readiness Cold, no match
+### 5b. Expression evaluates false, no false-branch configured → `action: null`
 
 ```bash
-curl -X POST http://localhost:3000/evaluate \
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
   -H 'content-type: application/json' \
   -d '{
     "data": {
       "objections": ["Down payment is the friction"],
-      "trust": "Warm",
       "readiness": "Cold"
     }
   }'
@@ -195,49 +195,97 @@ curl -X POST http://localhost:3000/evaluate \
 
 **200**
 ```json
-{ "evaluated": 9, "matched": [] }
+{
+  "ruleId": "99999999-9999-9999-9999-999999999999",
+  "ruleName": "Pitch 100% financing when down-payment / upfront blocks deal",
+  "result": false,
+  "action": null
+}
 ```
 
-### 5c. Multiple matches across different rules
+### 5c. Missing required field → 400
+
+If the rule references `objections` but you don't send it, the engine
+will not silently evaluate to `false` — it rejects the request.
 
 ```bash
-curl -X POST http://localhost:3000/evaluate \
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
+  -H 'content-type: application/json' \
+  -d '{
+    "data": { "readiness": "Hot" }
+  }'
+```
+
+**400**
+```json
+{
+  "error": "Data failed validation",
+  "errors": [
+    { "path": "data.objections", "message": "Missing required field 'objections'" }
+  ]
+}
+```
+
+### 5d. Wrong type → 400
+
+`objections` is `ENUM_SET` (array of strings). Sending a string is a
+type error.
+
+```bash
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
   -H 'content-type: application/json' \
   -d '{
     "data": {
-      "objections": [
-        "Wants neighbour / local reference",
-        "Price gap vs local vendor"
-      ],
-      "trust": "Warm",
+      "objections": "Down payment is the friction",
       "readiness": "Hot"
     }
   }'
 ```
 
-**200** — multiple actions fire, sorted by priority desc.
+**400**
 ```json
 {
-  "evaluated": 9,
-  "matched": [
-    {
-      "ruleId": "...",
-      "ruleName": "EC visit on neighbour-ref or warranty doubt + warm/hot readiness",
-      "branch": "true",
-      "actionId": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-      "actionName": "Schedule EC visit",
-      "priority": 10
-    },
-    {
-      "ruleId": "...",
-      "ruleName": "Bridge price gap when local-vendor objection + warm/hot trust",
-      "branch": "true",
-      "actionId": "...",
-      "actionName": "Bridge the price gap with the local vendor",
-      "priority": 10
-    }
+  "error": "Data failed validation",
+  "errors": [
+    { "path": "data.objections", "message": "Field 'objections' expects an array of strings, got string" }
   ]
 }
+```
+
+### 5e. Illegal enum value → 400
+
+```bash
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
+  -H 'content-type: application/json' \
+  -d '{
+    "data": {
+      "objections": ["Down payment is the friction"],
+      "readiness": "Hottt"
+    }
+  }'
+```
+
+**400**
+```json
+{
+  "error": "Data failed validation",
+  "errors": [
+    { "path": "data.readiness", "message": "Value 'Hottt' is not a legal value for field 'readiness'" }
+  ]
+}
+```
+
+### 5f. Unknown rule id → 404
+
+```bash
+curl -X POST http://localhost:3000/evaluate/00000000-0000-0000-0000-000000000000 \
+  -H 'content-type: application/json' \
+  -d '{"data":{}}'
+```
+
+**404**
+```json
+{ "error": "Rule not found" }
 ```
 
 ---
@@ -277,24 +325,29 @@ curl -X POST http://localhost:3000/rules \
 ### 6a. Trust = Hot → true branch fires
 
 ```bash
-curl -X POST http://localhost:3000/evaluate \
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
   -H 'content-type: application/json' \
   -d '{ "data": { "trust": "Hot" } }'
 ```
 
-**200** (relevant entry shown)
+**200**
 ```json
 {
+  "ruleId": "99999999-9999-9999-9999-999999999999",
   "ruleName": "Branch on trust temperature",
-  "branch": "true",
-  "actionName": "Schedule EC visit"
+  "result": true,
+  "action": {
+    "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    "name": "Schedule EC visit",
+    "branch": "true"
+  }
 }
 ```
 
 ### 6b. Trust = Cold → false branch fires
 
 ```bash
-curl -X POST http://localhost:3000/evaluate \
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
   -H 'content-type: application/json' \
   -d '{ "data": { "trust": "Cold" } }'
 ```
@@ -302,9 +355,14 @@ curl -X POST http://localhost:3000/evaluate \
 **200**
 ```json
 {
+  "ruleId": "99999999-9999-9999-9999-999999999999",
   "ruleName": "Branch on trust temperature",
-  "branch": "false",
-  "actionName": "Re-meeting with right DM"
+  "result": false,
+  "action": {
+    "id": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+    "name": "Re-meeting with right DM",
+    "branch": "false"
+  }
 }
 ```
 
@@ -340,7 +398,8 @@ curl -X PATCH http://localhost:3000/rules/99999999-9999-9999-9999-999999999999 \
 ### 7c. Soft-disable a rule
 
 `PATCH active: false` instead of `DELETE` if you might want to re-enable
-later. Inactive rules are skipped by `/evaluate`.
+later. The `active` flag is a soft-disable that documents intent;
+`/evaluate/:id` still evaluates the rule when called explicitly.
 
 ```bash
 curl -X PATCH http://localhost:3000/rules/99999999-9999-9999-9999-999999999999 \
@@ -480,10 +539,10 @@ curl -X POST http://localhost:3000/rules \
 { "error": "Unknown actionId '00000000-0000-0000-0000-000000000000'" }
 ```
 
-### 9e. Malformed `/evaluate` body
+### 9e. Malformed `/evaluate/:id` body
 
 ```bash
-curl -X POST http://localhost:3000/evaluate \
+curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999 \
   -H 'content-type: application/json' \
   -d '{}'
 ```
@@ -497,19 +556,15 @@ curl -X POST http://localhost:3000/evaluate \
 
 ## 10. Admin (internal)
 
-These are cache controls. You normally don't need them — rule writes
-through the API invalidate the rule cache automatically.
+You normally don't need this — rule reads are uncached, and the field
+repository is reloaded on its own when needed. The single admin route
+exists for the case where someone mutates `Field` / `RuleItem` /
+`Category` rows out of band (manual SQL, an admin tool not yet built).
 
-### 10a. Reload field repository (after editing Field / RuleItem rows out of band)
+### 10a. Reload field repository
 
 ```bash
 curl -X POST http://localhost:3000/admin/invalidate-registry
 ```
 
-### 10b. Reload active rules cache
-
-```bash
-curl -X POST http://localhost:3000/admin/invalidate-rules
-```
-
-Both return `{ "ok": true }`.
+Returns `{ "ok": true }`.
