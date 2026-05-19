@@ -3,19 +3,22 @@
   "module": "index.ts",
   "type": "module",
   "private": true,
+  "scripts": {
+    "start": "bun src/server.ts"
+  },
   "prisma": {
     "seed": "bun run prisma/seed.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",
-    "@types/json-logic-js": "^2.0.8",
-    "prisma": "^6"
+    "@types/json-logic-js": "^2.0.8"
   },
   "peerDependencies": {
     "typescript": "^5"
   },
   "dependencies": {
     "@prisma/client": "^6",
-    "json-logic-js": "^2.0.5"
+    "json-logic-js": "^2.0.5",
+    "prisma": "^6"
   }
 }

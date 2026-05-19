@@ -157,20 +157,97 @@ is the names of rule items in the referenced cohort / category. Authors
 should fetch those separately (see §4.5 below) or trust the validator to
 reject illegal values at rule-write time.
 
-### 4.2 `GET /actions`
+### 4.2 Actions — `/actions`
 
-Returns the catalog of action tags. A rule's `actionId` must be one of
-these.
+The catalog of action tags. A rule's `actionId` / `falseActionId` must
+refer to one of these.
 
-**Response 200**
+| Verb     | Path             | Body                                  | Response                 |
+| -------- | ---------------- | ------------------------------------- | ------------------------ |
+| `GET`    | `/actions`       | —                                     | `Action[]`               |
+| `POST`   | `/actions`       | `{ name, description? }`              | `Action` (201)           |
+| `GET`    | `/actions/:id`   | —                                     | `Action`                 |
+| `PATCH`  | `/actions/:id`   | partial `{ name?, description? }`     | `Action`                 |
+| `DELETE` | `/actions/:id`   | —                                     | 204 / 409 if referenced  |
 
+`name` is **unique**. `POST` with a duplicate `name` returns **409 Unique
+constraint violated**. `DELETE` returns **409 Cannot complete: still
+referenced by other records** when the action is referenced by any rule
+(`actionId` or `falseActionId`); detach the rules first.
+
+**Response shape**
 ```json
-[
-  { "id": "...", "name": "Schedule EC visit", "description": "...", "createdAt": "...", "updatedAt": "..." }
-]
+{
+  "id": "...",
+  "name": "Schedule EC visit",
+  "description": "...",
+  "createdAt": "2026-05-19T...",
+  "updatedAt": "2026-05-19T..."
+}
 ```
 
-### 4.3 `GET /rules`
+### 4.3 Cohorts — `/cohorts`
+
+Top level of the rule-item taxonomy. A cohort groups categories; each
+category groups rule items. Used as the source of legal values for any
+field with `valueSource: "RULE_ITEMS"` and a `sourceCohortId`.
+
+| Verb     | Path             | Body                                            | Response                |
+| -------- | ---------------- | ----------------------------------------------- | ----------------------- |
+| `GET`    | `/cohorts`       | —                                               | `Cohort[]`              |
+| `POST`   | `/cohorts`       | `{ number, name, description? }`                | `Cohort` (201)          |
+| `GET`    | `/cohorts/:id`   | —                                               | `Cohort & { categories }` |
+| `PATCH`  | `/cohorts/:id`   | partial `{ number?, name?, description? }`     | `Cohort`                |
+| `DELETE` | `/cohorts/:id`   | —                                               | 204                     |
+
+Both `number` and `name` are **unique**. **Delete cascades** to
+`Category` and `RuleItem`. Any `Field` whose `sourceCohortId` points at
+this cohort will have its FK nulled (the field keeps existing but loses
+its enumerated value list). The field-registry cache is invalidated
+automatically on every cohort write.
+
+### 4.4 Categories — `/categories`
+
+Categories sit between cohorts and rule items.
+
+| Verb     | Path                | Body                                                       | Response                  |
+| -------- | ------------------- | ---------------------------------------------------------- | ------------------------- |
+| `GET`    | `/categories`       | query: `?cohortId=<uuid>` (optional filter)                | `Category[]`              |
+| `POST`   | `/categories`       | `{ cohortId, name, description? }`                         | `Category` (201)          |
+| `GET`    | `/categories/:id`   | —                                                          | `Category & { ruleItems }` |
+| `PATCH`  | `/categories/:id`   | partial `{ cohortId?, name?, description? }`              | `Category`                |
+| `DELETE` | `/categories/:id`   | —                                                          | 204                       |
+
+`(cohortId, name)` is **unique**. `cohortId` must reference an existing
+cohort; unknown id → 400. **Delete cascades** to `RuleItem`. Field-registry
+cache is invalidated on every category write.
+
+### 4.5 Rule items — `/rule-items`
+
+The leaves of the taxonomy: the named nudges used as legal values for
+`ENUM_SET` / `ENUM` fields whose `valueSource: "RULE_ITEMS"`.
+
+| Verb     | Path                | Body                                                              | Response          |
+| -------- | ------------------- | ----------------------------------------------------------------- | ----------------- |
+| `GET`    | `/rule-items`       | query: `?categoryId=<uuid>` or `?cohortId=<uuid>` (optional)      | `RuleItem[]`      |
+| `POST`   | `/rule-items`       | `{ categoryId, name, description? }`                              | `RuleItem` (201)  |
+| `GET`    | `/rule-items/:id`   | —                                                                 | `RuleItem`        |
+| `PATCH`  | `/rule-items/:id`   | partial `{ categoryId?, name?, description? }`                    | `RuleItem`        |
+| `DELETE` | `/rule-items/:id`   | —                                                                 | 204               |
+
+`(categoryId, name)` is **unique**. `categoryId` must reference an
+existing category; unknown id → 400. The field-registry cache is
+invalidated on every rule-item write, so adding a nudge immediately
+extends the legal value set of any field sourced from that category /
+cohort.
+
+> **Note on rule integrity.** Renaming or deleting a rule item whose
+> name appears as a literal inside an existing rule's expression does
+> **not** retro-validate the rule. The rule continues to evaluate; the
+> literal just stops matching anything because the value has changed.
+> Re-validate by editing and re-`PATCH`ing the rule.
+
+### 4.6 `GET /rules`
 
 Lists all rules, sorted by priority desc then `createdAt` asc.
 
@@ -193,11 +270,11 @@ Lists all rules, sorted by priority desc then `createdAt` asc.
 ]
 ```
 
-### 4.4 `GET /rules/:id`
+### 4.7 `GET /rules/:id`
 
 Returns a single rule (same shape as the array element above) or `404`.
 
-### 4.5 `POST /rules`
+### 4.8 `POST /rules`
 
 Creates a rule. The expression is validated against the field repository
 **before** insert; if validation fails the rule is not created and a 400
@@ -235,7 +312,7 @@ including the `falseAction` join when set).
 { "error": "Unknown actionId '00000000-0000-0000-0000-000000000000'" }
 ```
 
-### 4.6 `PATCH /rules/:id`
+### 4.9 `PATCH /rules/:id`
 
 Partial update. Any subset of `{ name, description, actionId,
 falseActionId, expression, priority, active }` may be provided.
@@ -248,11 +325,11 @@ falseActionId, expression, priority, active }` may be provided.
 **Response 200** — the updated rule. **400** on validation failure. **404**
 if the rule doesn't exist.
 
-### 4.7 `DELETE /rules/:id`
+### 4.10 `DELETE /rules/:id`
 
 Deletes the rule. **Response 204** on success, **404** if not found.
 
-### 4.8 `POST /evaluate/:id`
+### 4.11 `POST /evaluate/:id`
 
 Runtime endpoint. Evaluates the **one rule** identified by `:id` against
 the data payload, after first validating the payload against the field
@@ -337,17 +414,18 @@ Possible `action` shapes summarised:
 { "error": "Rule not found" }
 ```
 
-### 4.9 Admin endpoints (internal)
+### 4.12 Admin endpoints (internal)
 
 | Endpoint                             | Purpose                                                |
 | ------------------------------------ | ------------------------------------------------------ |
 | `POST /admin/invalidate-registry`    | Force a reload of the field repository cache.          |
 | `GET /health`                        | `{ "ok": true }` — for liveness probes.                |
 
-The field-registry cache is invalidated only when the engine team mutates
-fields, rule items, or categories — until those endpoints exist, the
-admin route is the manual lever. Rules themselves are loaded per
-`/evaluate/:id` call, so no rule-side cache exists.
+The field-registry cache is invalidated automatically on cohort,
+category, and rule-item writes through this API. The admin route exists
+for the case where someone mutates those rows out of band (manual SQL,
+seed scripts). Rules themselves are not cached — `/evaluate/:id` reads
+the rule by primary key on each call.
 
 ---
 
@@ -650,6 +728,7 @@ or `data.<field>[<index>]`:
 
 | Version | Date       | Change                                                                                                                              |
 | ------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 0.4.0   | 2026-05-19 | CRUD endpoints for `/actions`, `/cohorts`, `/categories`, `/rule-items`. Taxonomy mutations invalidate the field-registry cache automatically. |
 | 0.3.0   | 2026-05-19 | **Breaking.** `POST /evaluate` removed; replaced by `POST /evaluate/:id` — single-rule, strict data validation, returns one action. |
 | 0.2.0   | 2026-05-18 | Rules gain optional `falseActionId`. `/evaluate` matches gained `branch: "true"\|"false"`.                                          |
 | 0.1.0   | 2026-05-18 | Initial contract. Field repository, rules CRUD, `/evaluate`.                                                                        |

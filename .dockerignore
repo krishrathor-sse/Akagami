@@ -1,0 +1,35 @@
+# Don't bake host secrets / build artifacts / VCS metadata into the image.
+.env
+.env.*
+.git
+.gitignore
+.cursor
+.vscode
+.idea
+.DS_Store
+
+# Local node_modules and dist — rebuilt inside the image
+node_modules
+dist
+out
+*.tgz
+
+# Tests + dev-only files don't ship to production
+**/*.test.ts
+**/*.test.js
+
+# Docs + examples stay in source control, not in the image
+docs
+examples
+README.md
+CLAUDE.md
+
+# Logs / coverage
+logs
+coverage
+*.log
+
+# Editor / OS junk
+*.swp
+*.swo
+Thumbs.db

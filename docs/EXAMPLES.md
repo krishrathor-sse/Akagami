@@ -557,9 +557,9 @@ curl -X POST http://localhost:3000/evaluate/99999999-9999-9999-9999-999999999999
 ## 10. Admin (internal)
 
 You normally don't need this — rule reads are uncached, and the field
-repository is reloaded on its own when needed. The single admin route
-exists for the case where someone mutates `Field` / `RuleItem` /
-`Category` rows out of band (manual SQL, an admin tool not yet built).
+repository is reloaded automatically whenever cohorts / categories /
+rule items are mutated through this API. The admin route exists for
+the case where someone mutates those rows out of band (manual SQL).
 
 ### 10a. Reload field repository
 
@@ -568,3 +568,138 @@ curl -X POST http://localhost:3000/admin/invalidate-registry
 ```
 
 Returns `{ "ok": true }`.
+
+---
+
+## 11. Managing actions and the taxonomy
+
+Full CRUD for the catalogs that rules depend on. All four resources
+follow the same pattern: `POST` to create, `GET` (list / by id) to read,
+`PATCH /:id` to update, `DELETE /:id` to remove.
+
+The field-registry cache is invalidated automatically on cohort,
+category, and rule-item writes, so newly-added nudges immediately become
+legal values in any field sourced from that cohort / category.
+
+### 11a. Actions — `/actions`
+
+`name` is unique. `DELETE` is rejected with **409** if any rule still
+references the action via `actionId` or `falseActionId`.
+
+```bash
+# Create
+curl -X POST http://localhost:3000/actions \
+  -H 'content-type: application/json' \
+  -d '{ "name": "Send congratulations card", "description": "Post-install delight" }'
+
+# List
+curl http://localhost:3000/actions
+
+# Fetch one
+curl http://localhost:3000/actions/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+
+# Update
+curl -X PATCH http://localhost:3000/actions/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa \
+  -H 'content-type: application/json' \
+  -d '{ "description": "Updated copy" }'
+
+# Delete (204; 409 if referenced)
+curl -X DELETE http://localhost:3000/actions/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+```
+
+**409 example** when name is already taken:
+```json
+{ "error": "Unique constraint violated", "fields": ["name"] }
+```
+
+### 11b. Cohorts — `/cohorts`
+
+`number` and `name` are both unique. `DELETE` **cascades** to all
+categories and rule items in the cohort.
+
+```bash
+# Create
+curl -X POST http://localhost:3000/cohorts \
+  -H 'content-type: application/json' \
+  -d '{ "number": 5, "name": "Post-Install Engagement", "description": "After commissioning" }'
+
+# List (ordered by number)
+curl http://localhost:3000/cohorts
+
+# Fetch one (with categories inlined)
+curl http://localhost:3000/cohorts/<cohort-id>
+
+# Update
+curl -X PATCH http://localhost:3000/cohorts/<cohort-id> \
+  -H 'content-type: application/json' \
+  -d '{ "description": "Refined description" }'
+
+# Delete — cascades to categories and rule items
+curl -X DELETE http://localhost:3000/cohorts/<cohort-id>
+```
+
+### 11c. Categories — `/categories`
+
+`(cohortId, name)` is unique. `cohortId` must reference an existing
+cohort. `DELETE` cascades to rule items.
+
+```bash
+# Create
+curl -X POST http://localhost:3000/categories \
+  -H 'content-type: application/json' \
+  -d '{ "cohortId": "<cohort-id>", "name": "Referral Asks", "description": "..." }'
+
+# List, optionally filtered by cohort
+curl 'http://localhost:3000/categories?cohortId=<cohort-id>'
+
+# Fetch one (with rule items inlined)
+curl http://localhost:3000/categories/<category-id>
+
+# Update (e.g. move to another cohort)
+curl -X PATCH http://localhost:3000/categories/<category-id> \
+  -H 'content-type: application/json' \
+  -d '{ "cohortId": "<new-cohort-id>" }'
+
+# Delete
+curl -X DELETE http://localhost:3000/categories/<category-id>
+```
+
+**400** when `cohortId` is unknown:
+```json
+{ "error": "Unknown cohortId '00000000-0000-0000-0000-000000000000'" }
+```
+
+### 11d. Rule items (nudges) — `/rule-items`
+
+`(categoryId, name)` is unique. `categoryId` must reference an existing
+category.
+
+```bash
+# Create — adding this nudge instantly extends the legal value set of any
+# field whose valueSource is RULE_ITEMS pointing at this cohort/category.
+curl -X POST http://localhost:3000/rule-items \
+  -H 'content-type: application/json' \
+  -d '{ "categoryId": "<category-id>", "name": "Asked about referral discount", "description": "..." }'
+
+# List, filterable by category OR by cohort (joins through category)
+curl 'http://localhost:3000/rule-items?categoryId=<category-id>'
+curl 'http://localhost:3000/rule-items?cohortId=<cohort-id>'
+
+# Fetch one
+curl http://localhost:3000/rule-items/<rule-item-id>
+
+# Update
+curl -X PATCH http://localhost:3000/rule-items/<rule-item-id> \
+  -H 'content-type: application/json' \
+  -d '{ "description": "Clarified scope" }'
+
+# Delete
+curl -X DELETE http://localhost:3000/rule-items/<rule-item-id>
+```
+
+> **Caveat.** Renaming or deleting a rule item whose name is hard-coded
+> as a literal inside an existing rule's expression does **not**
+> re-validate the rule. The rule keeps evaluating but the literal will
+> stop matching anything because the value has changed. Re-author the
+> rule (`PATCH /rules/:id` with a fresh `expression`) if you rename a
+> nudge that is referenced by rule literals.
